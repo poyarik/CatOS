@@ -1,16 +1,29 @@
 #ifndef IO_H
 #define IO_H
 
-// Чтение байта из порта
+#include <stdint.h>
+
+// Запись байта в указанный I/O порт
+
+static inline void outb(unsigned short port, unsigned char val) {
+    __asm__ __volatile__ ("outb %0, %1" : : "a"(val), "Nd"(port));
+}
+
+// Чтение байта из I/O порта
 static inline unsigned char inb(unsigned short port) {
-    unsigned char result;
-    __asm__ __volatile__("inb %1, %0" : "=a"(result) : "Nd"(port));
+    unsigned char ret;
+    __asm__ __volatile__ ("inb %1, %0" : "=a"(ret) : "Nd"(port));
+    return ret;
+}
+
+static inline uint16_t inw(uint16_t port) {
+    uint16_t result;
+    __asm__ __volatile__("inw %1, %0" : "=a"(result) : "Nd"(port));
     return result;
 }
 
-// Запись байта в порт
-static inline void outb(unsigned short port, unsigned char data) {
-    __asm__ __volatile__("outb %0, %1" : : "a"(data), "Nd"(port));
+static inline void outw(uint16_t port, uint16_t data) {
+    __asm__ __volatile__("outw %0, %1" : : "a"(data), "Nd"(port));
 }
 
 #endif

@@ -1,97 +1,138 @@
 #include "keyboard.h"
-#include "vga.h"
-#include "shell.h"
+#include "idt.h"
+#include "timer.h"
+#include "io.h"
+#include "ata.h"
+#include "framebuffer.h"
+#include "windows.h"
+#include <stdint.h>
 
-#define MAX_INPUT_LEN 256
+uint32_t* framebuffer = 0;
 
-const char* prompt = "CatOS>";
+extern char* prompt;
 extern volatile unsigned short* vga;
 extern int row;
 extern int cursor;
 
-// Запись байта в указанный I/O порт
-static inline void outb(unsigned short port, unsigned char val) {
-    __asm__ __volatile__ ("outb %0, %1" : : "a"(val), "Nd"(port));
+static inline void debug_out(char c) {
+    outb(0xE9, c);
 }
 
-// Чтение байта из I/O порта
-static inline unsigned char inb(unsigned short port) {
-    unsigned char ret;
-    __asm__ __volatile__ ("inb %1, %0" : "=a"(ret) : "Nd"(port));
-    return ret;
+void debug_print(const char *str) {
+    while (*str) {
+        debug_out(*str++);
+    }
 }
 
-void kmain(void) {
-    clear_vga();
-
-	outb(0x3D4, 0x0A);
-	outb(0x3D5, 0x20);
-
-    const char* str = "CatOS, Copyright (c) 2026 Poyarik. Rights Are Not Reserved.";
-    int base_cur = strlen(prompt);
-    unsigned char color = 0x8F;
-
-    int len = strlen(str);
-
-	row = 12;
-    int hidden_row = 0;
-    int col = (WIDTH - len) / 2;
-
-    int index = (row * WIDTH) + col;
-
-
-    for (int i = 0; str[i] != '\0'; i++) {
-        vga[index + i] = convert_to_vga(str[i], color);
+int strcmp(const char* s1, const char* s2) {
+    while (*s1 && (*s1 == *s2)) {
+        s1++;
+        s2++;
     }
+    return *(unsigned char*)s1 - *(unsigned char*)s2;
+}
 
-    delay(4000);
+// Превращает байт в строку из двух hex-символов (например, 0xAB -> "AB")
+void byte_to_hex(uint8_t byte, char *out_str) {
+    char hex_chars[] = "0123456789ABCDEF";
+    out_str[0] = hex_chars[(byte >> 4) & 0x0F]; // Старшая тетрада
+    out_str[1] = hex_chars[byte & 0x0F];        // Младшая тетрада
+    out_str[2] = '\0';
+}
 
-    clear_vga();
+void debug_print_hex_byte(uint8_t b) {
+    char buf[3];
+    byte_to_hex(b, buf);
+    debug_out(buf[0]);
+    debug_out(buf[1]);
 
-	row = 0;
-	println("Test console print\n");
-    println(prompt);
-	cursor = base_cur;
+	debug_print("\n");
+}
 
-	char buff[512] = "";
-	int buff_len = 0;
+void kmain(multiboot_info_t* mb_info) {
+	framebuffer = (uint32_t*)(uint32_t)mb_info->framebuffer_addr;
+	
+	debug_print("Halllooo\n");
 
-    while (1) {
-        char ch = keyboard_getchar();
-        if (ch == '\b') {
-            if (cursor > base_cur) {
-                cursor--;
-				buff[buff_len] = '\0';
-				buff_len--;
-                type_vga(row, cursor, ' ');
-                hidden_row = (cursor + 1) / WIDTH;
-            }
-        } 
-        else if (ch == '\n') {
-            row = row + hidden_row + 1;
-			cursor = 0;
-            hidden_row = 0;
+	gfx_clear(0x001A1A24);
 
-            if (row >= HEIGHT) {
-                row = 0;
-                clear_vga();
-            }
+	// draw_catos_logo(512, 384);
+	idt_init();
 
-			shell_execute(buff);
-			buff[0] = '\0';
-			buff_len = 0;
+	// delay(1);
 
-        	println(prompt);
-        } 
-        else if (ch != 0 && buff_len < MAX_INPUT_LEN) {
-            type_vga(row, cursor++, ch);
-			buff[buff_len] = ch;
-			buff[buff_len + 1] = '\0';
-			buff_len++;
+	// gfx_clear(0x001A1A24);
+	
+	delay(3);
 
-            if (cursor > WIDTH) {
-                hidden_row = (cursor + 1) / WIDTH;
-            }
-        }
-    }
+	uint8_t boot_sector[512];
+
+	for (int try = 0; try < 3; try++){
+		if (read_sector(0, boot_sector) == 0) {
+			uint16_t signature = *((uint16_t *)(boot_sector + 510));
+			
+			debug_print("Read: ");
+			debug_print_hex_byte((uint8_t)(signature >> 8));
+			debug_print_hex_byte((uint8_t)signature);
+			debug_print("\n");
+
+			if (signature == 0xAA55) {
+				create_window("Drive working", 600, 300);
+
+				fat32_bpb_t *bpb = (fat32_bpb_t *) boot_sector;
+
+				int data_start = bpb->reserved_sectors + (bpb->num_fats * bpb->fat_size_32);
+				uint32_t root_dir_lba = data_start + (bpb->root_cluster - 2) * bpb->sectors_per_cluster;
+
+				debug_print("secotr num ");
+				debug_print_hex_byte(bpb->sectors_per_cluster);
+
+				for(int s = 0; s < bpb->sectors_per_cluster; s++) {
+					debug_print("sector ");
+					debug_print_hex_byte(s);
+					uint8_t data[512];
+					read_sector(root_dir_lba + s, data);
+
+					uint32_t file_cluster = 0;
+					uint32_t file_size = 0;
+
+					fat32_direntry_t *entries = (fat32_direntry_t *) data;
+
+					for (int i = 0; i < 16; i++) {
+						debug_print("name: ");
+						debug_print_hex_byte(entries[i].name[0]);
+						debug_print("\n");
+						// Проверяем, что это не пустая запись (0x00) и не удаленный файл (0xE5)
+						if (entries[i].name[0] == 0x00) continue;
+						if (entries[i].name[0] == 0xE5) continue;
+
+						if(strcmp((char *)entries[i].name, "CAT     TXT") == 0) {
+							uint32_t file_cluster = ((uint32_t)entries[i].first_cluster_high << 16) | entries[i].first_cluster_low;
+							uint32_t file_size = entries[i].file_size;
+
+							uint8_t file_buffer[512];
+							uint32_t target_lba = data_start + (file_cluster - 2) * bpb->sectors_per_cluster;
+
+							read_sector(target_lba, file_buffer);
+
+							file_buffer[file_size] = '\0';
+							debug_print(file_buffer);
+						}
+					}
+				}
+				break;
+			}
+		}
+
+		debug_print("Not working\n");
+		delay(1);
+	}
+
+
+	while (1) {
+		__asm__ __volatile__("hlt");
+	}
+	//println(prompt);
+	//
+	// run_shell();
 }
